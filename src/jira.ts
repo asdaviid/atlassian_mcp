@@ -1,9 +1,10 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { AtlassianClient } from './atlassian.js';
-import { adfToMarkdown } from './content.js';
+import { adfToMarkdown, extractAdfMetadata } from './content.js';
 import { toolResult } from './mcp.js';
 import {
+  absoluteUrl,
   dedupeReferences,
   extractJiraReferencesFromText,
   jiraIssueReference,
@@ -41,6 +42,7 @@ type RawIssueFields = {
   parent?: RawLinkedIssue;
   subtasks?: RawLinkedIssue[];
   issuelinks?: RawIssueLink[];
+  attachment?: RawAttachment[];
   [field: string]: unknown;
 };
 
@@ -65,12 +67,33 @@ type RawIssueLink = {
 
 type RawComment = {
   id: string;
+  self?: string;
   body?: unknown;
+  renderedBody?: string;
   author?: JiraUser;
   updateAuthor?: JiraUser;
   created?: string;
   updated?: string;
   visibility?: { type?: string; value?: string };
+  properties?: RawEntityProperty[];
+};
+
+type RawEntityProperty = {
+  id?: string;
+  key?: string;
+  value?: unknown;
+};
+
+type RawAttachment = {
+  id: string;
+  filename?: string;
+  mimeType?: string;
+  size?: number;
+  author?: JiraUser;
+  created?: string;
+  content?: string;
+  thumbnail?: string;
+  self?: string;
 };
 
 type IssueSearchResponse = {
@@ -196,17 +219,34 @@ export function registerJiraTools(
         key: z.string().describe('Issue key, e.g. ENG-1234.'),
         includeComments: z.boolean().default(true),
         commentsLimit: z.number().int().min(0).max(50).default(10),
+        includeRenderedBody: z.boolean().default(false),
+        includeProperties: z.boolean().default(false),
         includeRaw: z.boolean().default(false),
         additionalFields: additionalFieldsSchema,
       },
     },
-    async ({ key, includeComments, commentsLimit, includeRaw, additionalFields }) => {
+    async ({
+      key,
+      includeComments,
+      commentsLimit,
+      includeRenderedBody,
+      includeProperties,
+      includeRaw,
+      additionalFields,
+    }) => {
       const raw = await client.jira<RawIssue>(`/issue/${encodeURIComponent(key)}`, {
         query: { fields: fieldList(DETAIL_FIELDS, additionalFields) },
       });
       const comments =
         includeComments && commentsLimit > 0
-          ? await fetchComments(client, key, 0, commentsLimit, '-created')
+          ? await fetchComments(
+              client,
+              key,
+              0,
+              commentsLimit,
+              '-created',
+              commentExpand(includeRenderedBody, includeProperties),
+            )
           : null;
       const issue = normalizeIssueDetail(
         raw,
@@ -243,10 +283,26 @@ export function registerJiraTools(
         startAt: z.number().int().min(0).default(0),
         maxResults: z.number().int().min(1).max(100).default(25),
         orderBy: z.string().default('-created'),
+        includeRenderedBody: z.boolean().default(false),
+        includeProperties: z.boolean().default(false),
       },
     },
-    async ({ key, startAt, maxResults, orderBy }) => {
-      const data = await fetchComments(client, key, startAt, maxResults, orderBy);
+    async ({
+      key,
+      startAt,
+      maxResults,
+      orderBy,
+      includeRenderedBody,
+      includeProperties,
+    }) => {
+      const data = await fetchComments(
+        client,
+        key,
+        startAt,
+        maxResults,
+        orderBy,
+        commentExpand(includeRenderedBody, includeProperties),
+      );
       const comments = normalizeComments(data.comments, client.siteUrl());
       return toolResult(
         {
@@ -263,6 +319,41 @@ export function registerJiraTools(
           ...comments.map(
             (comment) =>
               `- ${comment.id} by ${comment.author?.displayName ?? 'unknown'}`,
+          ),
+        ],
+      );
+    },
+  );
+
+  server.registerTool(
+    'jira_get_issue_attachments',
+    {
+      title: 'Get Jira issue attachments',
+      description:
+        'Fetch Jira issue attachment metadata. Does not download attachment content.',
+      inputSchema: {
+        key: z.string().describe('Issue key, e.g. ENG-1234.'),
+      },
+    },
+    async ({ key }) => {
+      const raw = await client.jira<RawIssue>(`/issue/${encodeURIComponent(key)}`, {
+        query: { fields: 'attachment' },
+      });
+      const attachments = (raw.fields.attachment ?? []).map((attachment) =>
+        normalizeAttachment(attachment, client.siteUrl()),
+      );
+
+      return toolResult(
+        {
+          key: raw.key,
+          count: attachments.length,
+          attachments,
+        },
+        [
+          `Found ${attachments.length} attachment${attachments.length === 1 ? '' : 's'} for ${raw.key}.`,
+          ...attachments.map(
+            (attachment) =>
+              `- ${attachment.filename ?? attachment.id}: ${attachment.mimeType ?? 'unknown'}`,
           ),
         ],
       );
@@ -314,10 +405,27 @@ async function fetchComments(
   startAt: number,
   maxResults: number,
   orderBy: string,
+  expand: string | undefined,
 ): Promise<CommentsResponse> {
   return client.jira<CommentsResponse>(`/issue/${encodeURIComponent(key)}/comment`, {
-    query: { startAt, maxResults, orderBy },
+    query: {
+      startAt,
+      maxResults,
+      orderBy,
+      expand,
+    },
   });
+}
+
+function commentExpand(
+  includeRenderedBody: boolean,
+  includeProperties: boolean,
+): string | undefined {
+  const fields = [
+    ...(includeRenderedBody ? ['renderedBody'] : []),
+    ...(includeProperties ? ['properties'] : []),
+  ];
+  return fields.length ? fields.join(',') : undefined;
 }
 
 function normalizeIssueSummary(
@@ -403,17 +511,40 @@ function normalizeIssueDetail(
 function normalizeComments(comments: RawComment[], siteUrl: string) {
   return comments.map((comment) => {
     const body = adfToMarkdown(comment.body);
+    const metadata = extractAdfMetadata(comment.body);
     return {
       id: comment.id,
+      selfUrl: comment.self ? absoluteUrl(comment.self, siteUrl) : null,
       author: normalizeUser(comment.author),
       updateAuthor: normalizeUser(comment.updateAuthor),
       body,
+      renderedBody: comment.renderedBody ?? null,
       created: comment.created ?? null,
       updated: comment.updated ?? null,
       visibility: comment.visibility ?? null,
+      properties: comment.properties ?? [],
+      mentions: metadata.mentions,
+      inlineCards: metadata.inlineCards,
+      media: metadata.media,
       linkedReferences: extractJiraReferencesFromText(body, siteUrl, 'mentioned in comment'),
     };
   });
+}
+
+function normalizeAttachment(attachment: RawAttachment, siteUrl: string) {
+  return {
+    id: attachment.id,
+    filename: attachment.filename ?? null,
+    mimeType: attachment.mimeType ?? null,
+    size: attachment.size ?? null,
+    author: normalizeUser(attachment.author),
+    created: attachment.created ?? null,
+    contentUrl: attachment.content ? absoluteUrl(attachment.content, siteUrl) : null,
+    thumbnailUrl: attachment.thumbnail
+      ? absoluteUrl(attachment.thumbnail, siteUrl)
+      : null,
+    selfUrl: attachment.self ? absoluteUrl(attachment.self, siteUrl) : null,
+  };
 }
 
 function normalizeIssueLink(link: RawIssueLink, siteUrl: string) {

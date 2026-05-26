@@ -13,6 +13,28 @@ type AdfNode = {
   content?: AdfNode[];
 };
 
+export type AdfMetadata = {
+  mentions: AdfMention[];
+  inlineCards: AdfInlineCard[];
+  media: AdfMedia[];
+};
+
+export type AdfMention = {
+  accountId: string | null;
+  displayText: string | null;
+};
+
+export type AdfInlineCard = {
+  url: string;
+};
+
+export type AdfMedia = {
+  id: string | null;
+  type: string | null;
+  collection: string | null;
+  alt: string | null;
+};
+
 const turndown = new TurndownService({
   bulletListMarker: '-',
   codeBlockStyle: 'fenced',
@@ -32,6 +54,20 @@ const CONTENT_MACROS = new Set([
 export function adfToMarkdown(value: unknown): string {
   if (!isAdfNode(value)) return '';
   return normalizeMarkdown(renderBlocks(value.content ?? []));
+}
+
+export function extractAdfMetadata(value: unknown): AdfMetadata {
+  const metadata: AdfMetadata = {
+    mentions: [],
+    inlineCards: [],
+    media: [],
+  };
+
+  if (isAdfNode(value)) {
+    collectAdfMetadata(value, metadata);
+  }
+
+  return metadata;
 }
 
 export function confluenceStorageToMarkdown(storage: string): string {
@@ -220,6 +256,11 @@ function renderInlineNode(node: AdfNode): string {
       const url = stringAttr(node, 'url');
       return url ? `[${url}](${url})` : '';
     }
+    case 'media':
+      return `[media: ${stringAttr(node, 'alt') ?? stringAttr(node, 'id') ?? 'file'}]`;
+    case 'mediaGroup':
+    case 'mediaSingle':
+      return renderInline(node.content ?? []);
     default:
       return renderInline(node.content ?? []);
   }
@@ -286,6 +327,35 @@ function normalizeMarkdown(markdown: string): string {
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+}
+
+function collectAdfMetadata(node: AdfNode, metadata: AdfMetadata): void {
+  switch (node.type) {
+    case 'mention':
+      metadata.mentions.push({
+        accountId: stringAttr(node, 'id') ?? null,
+        displayText:
+          stringAttr(node, 'text') ?? stringAttr(node, 'displayName') ?? null,
+      });
+      break;
+    case 'inlineCard': {
+      const url = stringAttr(node, 'url');
+      if (url) metadata.inlineCards.push({ url });
+      break;
+    }
+    case 'media':
+      metadata.media.push({
+        id: stringAttr(node, 'id') ?? null,
+        type: stringAttr(node, 'type') ?? null,
+        collection: stringAttr(node, 'collection') ?? null,
+        alt: stringAttr(node, 'alt') ?? null,
+      });
+      break;
+  }
+
+  for (const child of node.content ?? []) {
+    collectAdfMetadata(child, metadata);
+  }
 }
 
 function isAdfNode(value: unknown): value is AdfNode {

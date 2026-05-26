@@ -10,9 +10,12 @@ tools for Atlassian Cloud over stdio.
 | `jira_search_issues` | Search Jira issues with raw JQL and `nextPageToken` pagination. |
 | `jira_get_issue` | Fetch a single issue with metadata, Markdown description, references, and optional recent comments. |
 | `jira_get_issue_comments` | Fetch paginated comments for one issue. |
+| `jira_get_issue_attachments` | Fetch attachment metadata for one issue. |
 | `jira_search_projects` | Search visible Jira projects for project keys and names. |
 | `confluence_search_pages` | Search Confluence with raw CQL and cursor pagination. |
 | `confluence_get_page` | Fetch a page by ID with Markdown body and extracted references. |
+| `confluence_get_page_comments` | Fetch footer and inline page comments, including nested replies. |
+| `confluence_get_page_attachments` | Fetch page attachment metadata. |
 | `confluence_list_spaces` | List visible Confluence spaces. |
 | `confluence_get_page_children` | List direct child pages for a page. |
 
@@ -20,7 +23,8 @@ Tool results include `structuredContent` for agents and a concise text summary f
 humans. Page and issue reads also return `linkedReferences`, including Jira keys
 and Confluence page links with a `suggestedTool` and `suggestedInput`. Agents can
 use those references to intentionally fetch more context instead of being limited
-to the current page or issue text.
+to the current page or issue text. Attachment tools return metadata and URLs only;
+they do not download or interpret binary files.
 
 ## Rate limits
 

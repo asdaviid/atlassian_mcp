@@ -10,12 +10,14 @@ import {
   extractConfluenceReferencesFromStorage,
   extractExternalLinksFromStorage,
   extractJiraReferencesFromText,
+  type LinkedReference,
 } from './references.js';
 
 type ConfluenceLinks = {
   webui?: string;
   next?: string;
   base?: string;
+  download?: string;
 };
 
 type SearchResponse = {
@@ -82,6 +84,78 @@ type ChildPage = {
   title: string;
   spaceId?: string;
   childPosition?: number;
+};
+
+type ConfluenceVersion = {
+  number?: number;
+  createdAt?: string;
+  message?: string;
+  authorId?: string;
+  minorEdit?: boolean;
+};
+
+type ConfluenceCommentType = 'footer' | 'inline';
+
+type ConfluenceComment = {
+  id: string;
+  status?: string;
+  title?: string;
+  pageId?: string;
+  parentCommentId?: string;
+  version?: ConfluenceVersion;
+  body?: { storage?: { value?: string; representation?: string } };
+  resolutionStatus?: string;
+  properties?: {
+    inlineMarkerRef?: string;
+    inlineOriginalSelection?: string;
+  };
+  _links?: ConfluenceLinks;
+};
+
+type NormalizedConfluenceVersion = {
+  number: number | null;
+  createdAt: string | null;
+  message: string | null;
+  authorId: string | null;
+  minorEdit: boolean | null;
+} | null;
+
+type NormalizedConfluenceComment = {
+  type: ConfluenceCommentType;
+  id: string;
+  parentCommentId: string | null;
+  body: string;
+  status: string | null;
+  version: NormalizedConfluenceVersion;
+  url: string | null;
+  resolutionStatus: string | null;
+  selectionText: string | null;
+  inlineMarkerRef: string | null;
+  linkedReferences: LinkedReference[];
+  replies: NormalizedConfluenceComment[];
+};
+
+type CommentWorkItem = {
+  type: ConfluenceCommentType;
+  parentId: string;
+  cursor?: string;
+};
+
+type AttachmentV2 = {
+  id: string;
+  status?: string;
+  title?: string;
+  createdAt?: string;
+  pageId?: string;
+  mediaType?: string;
+  mediaTypeDescription?: string;
+  comment?: string;
+  fileId?: string;
+  fileSize?: number;
+  webuiLink?: string;
+  downloadLink?: string;
+  version?: ConfluenceVersion;
+  _links?: ConfluenceLinks;
 };
 
 export function registerConfluenceTools(
@@ -211,6 +285,91 @@ export function registerConfluenceTools(
   );
 
   server.registerTool(
+    'confluence_get_page_comments',
+    {
+      title: 'Get Confluence page comments',
+      description:
+        'Fetch footer and inline comments for a Confluence page, including nested replies.',
+      inputSchema: {
+        id: z.string().describe('Page ID (numeric string).'),
+        limit: z.number().int().min(1).max(50).default(25),
+        footerCursor: z.string().optional(),
+        inlineCursor: z.string().optional(),
+        maxComments: z.number().int().min(1).max(500).default(200),
+        includeFooter: z.boolean().default(true),
+        includeInline: z.boolean().default(true),
+      },
+    },
+    async ({
+      id,
+      limit,
+      footerCursor,
+      inlineCursor,
+      maxComments,
+      includeFooter,
+      includeInline,
+    }) => {
+      const result = await fetchPageComments(
+        client,
+        id,
+        limit,
+        maxComments,
+        { footer: includeFooter, inline: includeInline },
+        { footer: footerCursor, inline: inlineCursor },
+      );
+
+      return toolResult(
+        result,
+        [
+          `Fetched ${result.count} Confluence comment${result.count === 1 ? '' : 's'} for page ${id}.`,
+          result.truncated ? 'Comment traversal was truncated by maxComments.' : '',
+        ],
+      );
+    },
+  );
+
+  server.registerTool(
+    'confluence_get_page_attachments',
+    {
+      title: 'Get Confluence page attachments',
+      description:
+        'Fetch Confluence page attachment metadata. Does not download attachment content.',
+      inputSchema: {
+        id: z.string().describe('Page ID (numeric string).'),
+        limit: z.number().int().min(1).max(100).default(25),
+        cursor: z.string().optional(),
+        mediaType: z.string().optional(),
+        filename: z.string().optional(),
+      },
+    },
+    async ({ id, limit, cursor, mediaType, filename }) => {
+      const data = await client.confluenceV2<MultiEntityResponse<AttachmentV2>>(
+        `/pages/${encodeURIComponent(id)}/attachments`,
+        { query: { limit, cursor, mediaType, filename } },
+      );
+      const attachments = data.results.map((attachment) =>
+        normalizeAttachment(attachment, client.siteUrl()),
+      );
+
+      return toolResult(
+        {
+          pageId: id,
+          count: attachments.length,
+          pagination: { nextCursor: cursorFromNextLink(data._links?.next) },
+          attachments,
+        },
+        [
+          `Found ${attachments.length} attachment${attachments.length === 1 ? '' : 's'} for page ${id}.`,
+          ...attachments.map(
+            (attachment) =>
+              `- ${attachment.title ?? attachment.id}: ${attachment.mediaType ?? 'unknown'}`,
+          ),
+        ],
+      );
+    },
+  );
+
+  server.registerTool(
     'confluence_get_page_children',
     {
       title: 'Get Confluence page children',
@@ -245,6 +404,246 @@ export function registerConfluenceTools(
   );
 }
 
+async function fetchPageComments(
+  client: AtlassianClient,
+  pageId: string,
+  limit: number,
+  maxComments: number,
+  include: { footer: boolean; inline: boolean },
+  cursors: { footer: string | undefined; inline: string | undefined },
+) {
+  const flat: NormalizedConfluenceComment[] = [];
+  const queue: CommentWorkItem[] = [];
+  let nextFooterCursor: string | null = null;
+  let nextInlineCursor: string | null = null;
+  let truncated = false;
+
+  if (include.footer) {
+    const result = await fetchRootComments(
+      client,
+      pageId,
+      'footer',
+      limit,
+      cursors.footer,
+      maxComments - flat.length,
+    );
+    flat.push(...result.comments);
+    queue.push(
+      ...result.comments.map(({ id, type }) => ({ parentId: id, type })),
+    );
+    nextFooterCursor = result.nextCursor;
+    truncated ||= result.truncated;
+  }
+
+  if (include.inline && flat.length < maxComments) {
+    const result = await fetchRootComments(
+      client,
+      pageId,
+      'inline',
+      limit,
+      cursors.inline,
+      maxComments - flat.length,
+    );
+    flat.push(...result.comments);
+    queue.push(
+      ...result.comments.map(({ id, type }) => ({ parentId: id, type })),
+    );
+    nextInlineCursor = result.nextCursor;
+    truncated ||= result.truncated;
+  } else if (include.inline) {
+    truncated = true;
+  }
+
+  while (queue.length > 0 && flat.length < maxComments) {
+    const work = queue.shift();
+    if (!work) break;
+
+    const result = await fetchChildComments(
+      client,
+      work,
+      limit,
+      maxComments - flat.length,
+    );
+    flat.push(...result.comments);
+    queue.push(
+      ...result.comments.map(({ id, type }) => ({ parentId: id, type })),
+    );
+
+    if (result.nextCursor && flat.length < maxComments) {
+      queue.push({ ...work, cursor: result.nextCursor });
+    }
+    truncated ||= result.truncated;
+  }
+
+  if (queue.length > 0) truncated = true;
+
+  return {
+    pageId,
+    count: flat.length,
+    truncated,
+    pagination: {
+      nextFooterCursor,
+      nextInlineCursor,
+    },
+    comments: commentTree(flat),
+  };
+}
+
+async function fetchRootComments(
+  client: AtlassianClient,
+  pageId: string,
+  type: ConfluenceCommentType,
+  limit: number,
+  cursor: string | undefined,
+  budget: number,
+): Promise<{
+  comments: NormalizedConfluenceComment[];
+  nextCursor: string | null;
+  truncated: boolean;
+}> {
+  if (budget <= 0) {
+    return { comments: [], nextCursor: null, truncated: true };
+  }
+
+  const data = await client.confluenceV2<MultiEntityResponse<ConfluenceComment>>(
+    rootCommentsPath(pageId, type),
+    {
+      query: {
+        'body-format': 'storage',
+        limit: Math.min(limit, budget),
+        cursor,
+      },
+    },
+  );
+  const comments = data.results
+    .slice(0, budget)
+    .map((comment) => normalizeComment(comment, type, client.siteUrl()));
+  const nextCursor = cursorFromNextLink(data._links?.next);
+
+  return {
+    comments,
+    nextCursor,
+    truncated: comments.length >= budget && nextCursor !== null,
+  };
+}
+
+async function fetchChildComments(
+  client: AtlassianClient,
+  work: CommentWorkItem,
+  limit: number,
+  budget: number,
+): Promise<{ comments: NormalizedConfluenceComment[]; nextCursor: string | null; truncated: boolean }> {
+  if (budget <= 0) {
+    return { comments: [], nextCursor: null, truncated: true };
+  }
+
+  const data = await client.confluenceV2<MultiEntityResponse<ConfluenceComment>>(
+    childCommentsPath(work),
+    {
+      query: {
+        'body-format': 'storage',
+        limit: Math.min(limit, budget),
+        cursor: work.cursor,
+      },
+    },
+  );
+  const comments = data.results
+    .slice(0, budget)
+    .map((comment) =>
+      normalizeComment(
+        { ...comment, parentCommentId: comment.parentCommentId ?? work.parentId },
+        work.type,
+        client.siteUrl(),
+      ),
+    );
+  const nextCursor = cursorFromNextLink(data._links?.next);
+
+  return {
+    comments,
+    nextCursor,
+    truncated: comments.length >= budget && nextCursor !== null,
+  };
+}
+
+function rootCommentsPath(pageId: string, type: ConfluenceCommentType): string {
+  const encodedId = encodeURIComponent(pageId);
+  return type === 'footer'
+    ? `/pages/${encodedId}/footer-comments`
+    : `/pages/${encodedId}/inline-comments`;
+}
+
+function childCommentsPath(work: CommentWorkItem): string {
+  const encodedId = encodeURIComponent(work.parentId);
+  return work.type === 'footer'
+    ? `/footer-comments/${encodedId}/children`
+    : `/inline-comments/${encodedId}/children`;
+}
+
+function normalizeComment(
+  comment: ConfluenceComment,
+  type: ConfluenceCommentType,
+  siteUrl: string,
+): NormalizedConfluenceComment {
+  const storage = comment.body?.storage?.value ?? '';
+  const body = confluenceStorageToMarkdown(storage);
+
+  return {
+    type,
+    id: comment.id,
+    parentCommentId: comment.parentCommentId ?? null,
+    body,
+    status: comment.status ?? null,
+    version: normalizeVersion(comment.version),
+    url: confluenceWebUrl(siteUrl, comment._links?.webui, undefined),
+    resolutionStatus: comment.resolutionStatus ?? null,
+    selectionText: comment.properties?.inlineOriginalSelection ?? null,
+    inlineMarkerRef: comment.properties?.inlineMarkerRef ?? null,
+    linkedReferences: dedupeReferences([
+      ...extractConfluenceReferencesFromStorage(storage, siteUrl),
+      ...extractJiraReferencesFromText(body, siteUrl, 'mentioned in comment'),
+    ]),
+    replies: [],
+  };
+}
+
+function commentTree(
+  comments: NormalizedConfluenceComment[],
+): NormalizedConfluenceComment[] {
+  const byId = new Map<string, NormalizedConfluenceComment>();
+  for (const comment of comments) {
+    byId.set(comment.id, { ...comment, replies: [] });
+  }
+
+  const roots: NormalizedConfluenceComment[] = [];
+  for (const comment of byId.values()) {
+    if (comment.parentCommentId) {
+      const parent = byId.get(comment.parentCommentId);
+      if (parent) {
+        parent.replies.push(comment);
+        continue;
+      }
+    }
+    roots.push(comment);
+  }
+
+  sortComments(roots);
+  return roots;
+}
+
+function sortComments(comments: NormalizedConfluenceComment[]): void {
+  comments.sort(compareComments);
+  for (const comment of comments) {
+    sortComments(comment.replies);
+  }
+}
+
+function compareComments(
+  a: NormalizedConfluenceComment,
+  b: NormalizedConfluenceComment,
+): number {
+  return (a.version?.createdAt ?? '').localeCompare(b.version?.createdAt ?? '');
+}
+
 function normalizeSearchResult(result: SearchResult, siteUrl: string) {
   const content = result.content;
   return {
@@ -270,17 +669,44 @@ function normalizePage(page: PageV2, siteUrl: string) {
     parentId: page.parentId ?? null,
     parentType: page.parentType ?? null,
     createdAt: page.createdAt ?? null,
-    version: page.version
-      ? {
-          number: page.version.number ?? null,
-          createdAt: page.version.createdAt ?? null,
-          message: page.version.message ?? null,
-          authorId: page.version.authorId ?? null,
-          minorEdit: page.version.minorEdit ?? null,
-        }
-      : null,
+    version: normalizeVersion(page.version),
     url: confluenceWebUrl(siteUrl, page._links?.webui, page.id),
   };
+}
+
+function normalizeAttachment(attachment: AttachmentV2, siteUrl: string) {
+  const webUrl = attachment.webuiLink ?? attachment._links?.webui;
+  const downloadUrl = attachment.downloadLink ?? attachment._links?.download;
+
+  return {
+    id: attachment.id,
+    title: attachment.title ?? null,
+    status: attachment.status ?? null,
+    createdAt: attachment.createdAt ?? null,
+    mediaType: attachment.mediaType ?? null,
+    mediaTypeDescription: attachment.mediaTypeDescription ?? null,
+    fileSize: attachment.fileSize ?? null,
+    comment: attachment.comment ?? null,
+    pageId: attachment.pageId ?? null,
+    fileId: attachment.fileId ?? null,
+    version: normalizeVersion(attachment.version),
+    webUrl: webUrl ? absoluteUrl(webUrl, siteUrl) : null,
+    downloadUrl: downloadUrl ? absoluteUrl(downloadUrl, siteUrl) : null,
+  };
+}
+
+function normalizeVersion(
+  version: ConfluenceVersion | undefined,
+): NormalizedConfluenceVersion {
+  return version
+    ? {
+        number: version.number ?? null,
+        createdAt: version.createdAt ?? null,
+        message: version.message ?? null,
+        authorId: version.authorId ?? null,
+        minorEdit: version.minorEdit ?? null,
+      }
+    : null;
 }
 
 function normalizeSpace(space: SpaceV2, siteUrl: string) {

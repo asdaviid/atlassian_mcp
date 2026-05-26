@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { adfToMarkdown, confluenceStorageToMarkdown } from '../src/content.js';
+import {
+  adfToMarkdown,
+  confluenceStorageToMarkdown,
+  extractAdfMetadata,
+} from '../src/content.js';
 import {
   extractExternalLinksFromStorage,
   extractConfluenceReferencesFromStorage,
@@ -38,6 +42,59 @@ test('converts Jira ADF to Markdown', () => {
   });
 
   assert.equal(markdown, 'See **ENG-123** and docs.\n\n- first');
+});
+
+test('extracts Jira ADF mentions, inline cards, and media metadata', () => {
+  const adf = {
+    type: 'doc',
+    version: 1,
+    content: [
+      {
+        type: 'paragraph',
+        content: [
+          {
+            type: 'mention',
+            attrs: { id: 'abc-123', text: '@Ada Lovelace' },
+          },
+          {
+            type: 'inlineCard',
+            attrs: { url: 'https://example.atlassian.net/browse/ENG-1' },
+          },
+        ],
+      },
+      {
+        type: 'mediaSingle',
+        content: [
+          {
+            type: 'media',
+            attrs: {
+              id: 'media-1',
+              type: 'file',
+              collection: 'jira-attachments',
+              alt: 'screenshot.png',
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  assert.equal(
+    adfToMarkdown(adf),
+    '@Ada Lovelace[https://example.atlassian.net/browse/ENG-1](https://example.atlassian.net/browse/ENG-1)\n\n[media: screenshot.png]',
+  );
+  assert.deepEqual(extractAdfMetadata(adf), {
+    mentions: [{ accountId: 'abc-123', displayText: '@Ada Lovelace' }],
+    inlineCards: [{ url: 'https://example.atlassian.net/browse/ENG-1' }],
+    media: [
+      {
+        id: 'media-1',
+        type: 'file',
+        collection: 'jira-attachments',
+        alt: 'screenshot.png',
+      },
+    ],
+  });
 });
 
 test('converts Confluence storage links to Markdown text', () => {

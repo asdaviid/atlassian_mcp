@@ -50,10 +50,13 @@ async function assertToolList(args: string[]): Promise<void> {
       result.tools.map((tool) => tool.name).sort(),
       [
         'confluence_get_page',
+        'confluence_get_page_attachments',
         'confluence_get_page_children',
+        'confluence_get_page_comments',
         'confluence_list_spaces',
         'confluence_search_pages',
         'jira_get_issue',
+        'jira_get_issue_attachments',
         'jira_get_issue_comments',
         'jira_search_issues',
         'jira_search_projects',
